@@ -13,7 +13,8 @@ function normalizeMovementModePathEntry(entry) {
 	const valuePath = String(entry.valuePath ?? entry.path ?? '').trim();
 	if (!key || !valuePath) return null;
 	const label = typeof entry.label === 'string' ? entry.label : undefined;
-	return { key, label, valuePath };
+	const fallbackValuePath = String(entry.fallbackValuePath ?? '').trim();
+	return { key, label, valuePath, fallbackValuePath };
 }
 
 function normalizeMovementModeEntry(entry) {
@@ -88,7 +89,10 @@ export function getMovementModes(actor) {
 	for (const entry of modePaths) {
 		const modePath = normalizeMovementModePathEntry(entry);
 		if (!modePath || modes.has(modePath.key)) continue;
-		const value = Number(foundry.utils.getProperty(actor, modePath.valuePath));
+		let value = foundry.utils.getProperty(actor, modePath.valuePath);
+		if (value == null && modePath.fallbackValuePath) {
+			value = foundry.utils.getProperty(actor, modePath.fallbackValuePath);
+		}
 		const mode = normalizeMovementModeEntry({ ...modePath, value });
 		if (mode) modes.set(mode.key, mode);
 	}
