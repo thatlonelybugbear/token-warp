@@ -326,11 +326,11 @@ export function enableContinuousKeyboardMovement() {
 
 	const move = async () => {
 		if (
-			continuousKeyboardMovementPending ||
 			!settings.continuousKeyboardMovement ||
 			canvas.activeLayer !== canvas.tokens
 		)
 			return stop(true);
+		if (continuousKeyboardMovementPending) return;
 
 		let moveKeys = new Set(
 			Array.from(activeMovementKeys).flatMap(
@@ -380,16 +380,22 @@ export function enableContinuousKeyboardMovement() {
 		'keydown',
 		(event) => {
 			if (event.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-			const directions = movementKeys.get(event.code);
 			if (
-				!directions ||
+				!movementKeys.has(event.code) ||
 				!settings.continuousKeyboardMovement ||
 				canvas.activeLayer !== canvas.tokens
 			)
 				return;
+
+			// Keep repeats with the handler that received the initial press.
+			if (event.repeat) {
+				if (!activeMovementKeys.has(event.code)) return;
+			} else if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
+				return;
+			}
+
 			event.preventDefault();
 			event.stopImmediatePropagation();
-			game.keyboard.moveKeys.clear();
 			if (event.repeat) return;
 			activeMovementKeys.add(event.code);
 			stop();
@@ -403,9 +409,7 @@ export function enableContinuousKeyboardMovement() {
 		true,
 	);
 	window.addEventListener('keyup', (event) => {
-		if (!movementKeys.has(event.code)) return;
-		game.keyboard.moveKeys.clear();
-		activeMovementKeys.delete(event.code);
+		if (!activeMovementKeys.delete(event.code)) return;
 		if (!activeMovementKeys.size) stop();
 	}, true);
 	window.addEventListener('blur', () => stop(true));
