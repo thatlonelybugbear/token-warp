@@ -325,6 +325,7 @@ export function enableContinuousKeyboardMovement() {
 			canvas.activeLayer !== canvas.tokens
 		)
 			return stop(true);
+		if (game.paused && !game.user.isGM) return stop();
 		if (continuousKeyboardMovementPending) return;
 
 		let moveKeys = new Set(Array.from(activeMovementKeys.values()).flat());
@@ -381,6 +382,7 @@ export function enableContinuousKeyboardMovement() {
 			if (event.repeat) {
 				if (!activeMovementKeys.has(event.code)) return;
 			} else {
+				if (game.paused && !game.user.isGM) return;
 				const context = KeyboardManager.getKeyboardEventContext(event);
 				const binding = KeyboardManager._getMatchingActions(context).find(
 					(action) => action.onDown,
@@ -403,14 +405,15 @@ export function enableContinuousKeyboardMovement() {
 			continuousKeyboardMovementStart = setTimeout(() => {
 				continuousKeyboardMovementStart = null;
 				if (!activeMovementKeys.size) return;
-				move();
 				continuousKeyboardMovementTimer = setInterval(move, 100);
+				move();
 			}, 50);
 		},
 		true,
 	);
 	window.addEventListener('keyup', (event) => {
 		if (!activeMovementKeys.delete(event.code)) return;
+		event.stopImmediatePropagation();
 		if (!activeMovementKeys.size) stop();
 	}, true);
 	window.addEventListener('blur', () => stop(true));
