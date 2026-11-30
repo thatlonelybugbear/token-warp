@@ -305,13 +305,8 @@ export function enableContinuousKeyboardMovement() {
 			CONST.MOVEMENT_DIRECTIONS.RIGHT,
 		],
 	};
-	const movementKeys = new Map();
-	for (const [action, directions] of Object.entries(movementActions)) {
-		for (const binding of game.keybindings.get('core', action)) {
-			movementKeys.set(binding.key, directions);
-		}
-	}
-	const activeMovementKeys = new Set();
+	const { KeyboardManager } = foundry.helpers.interaction;
+	const activeMovementKeys = new Map();
 
 	const stop = (clearKeys = false) => {
 		if (clearKeys) activeMovementKeys.clear();
@@ -332,11 +327,7 @@ export function enableContinuousKeyboardMovement() {
 			return stop(true);
 		if (continuousKeyboardMovementPending) return;
 
-		let moveKeys = new Set(
-			Array.from(activeMovementKeys).flatMap(
-				(key) => movementKeys.get(key) ?? [],
-			),
-		);
+		let moveKeys = new Set(Array.from(activeMovementKeys.values()).flat());
 		if (!moveKeys.size) return stop();
 		if (
 			canvas.grid.type === CONST.GRID_TYPES.SQUARE &&
@@ -381,23 +372,33 @@ export function enableContinuousKeyboardMovement() {
 		(event) => {
 			if (event.target.closest('input, textarea, select, [contenteditable="true"]')) return;
 			if (
-				!movementKeys.has(event.code) ||
+				event.isComposing ||
 				!settings.continuousKeyboardMovement ||
 				canvas.activeLayer !== canvas.tokens
 			)
 				return;
 
-			// Keep repeats with the handler that received the initial press.
 			if (event.repeat) {
 				if (!activeMovementKeys.has(event.code)) return;
-			} else if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
-				return;
+			} else {
+				const context = KeyboardManager.getKeyboardEventContext(event);
+				const binding = KeyboardManager._getMatchingActions(context).find(
+					(action) => action.onDown,
+				);
+				if (!binding?.action.startsWith('core.')) return;
+				const directions = movementActions[binding.action.slice('core.'.length)];
+				// Optional modifiers such as Shift retain Foundry's native behavior.
+				if (
+					!directions ||
+					!context.modifiers.every((modifier) => binding.requiredModifiers.includes(modifier))
+				)
+					return;
+				activeMovementKeys.set(event.code, directions);
 			}
 
 			event.preventDefault();
 			event.stopImmediatePropagation();
 			if (event.repeat) return;
-			activeMovementKeys.add(event.code);
 			stop();
 			continuousKeyboardMovementStart = setTimeout(() => {
 				continuousKeyboardMovementStart = null;
