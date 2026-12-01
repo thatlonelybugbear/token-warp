@@ -24,6 +24,9 @@ const LEGACY_HOOK_ARG_WARNINGS = new Set();
 let continuousKeyboardMovementTimer = null;
 let continuousKeyboardMovementStart = null;
 let continuousKeyboardMovementPending = false;
+const viewportFollowTokens = new Map();
+let viewportFollowFrame = null;
+let viewportFollowCenter = null;
 const triggers = [
 	'All hooks',
 	'Pre token creation',
@@ -2369,6 +2372,52 @@ export async function _executePostUpdateToken(
 		);
 	}
 }
+function followMovingTokens() {
+	viewportFollowFrame = null;
+	if (!settings.centerViewportOnMovement || !canvas.ready) {
+		viewportFollowTokens.clear();
+		viewportFollowCenter = null;
+		return;
+	}
+
+	let left = Infinity;
+	let top = Infinity;
+	let right = -Infinity;
+	let bottom = -Infinity;
+	let tokenCount = 0;
+	let lastToken;
+	for (const [token, movement] of viewportFollowTokens) {
+		if (token.destroyed || token.document.parent !== canvas.scene) {
+			viewportFollowTokens.delete(token);
+			continue;
+		}
+		const { x, y, width, height } = token.bounds;
+		left = Math.min(left, x);
+		top = Math.min(top, y);
+		right = Math.max(right, x + width);
+		bottom = Math.max(bottom, y + height);
+		tokenCount++;
+		lastToken = token;
+		if (movement.finished) viewportFollowTokens.delete(token);
+	}
+
+	if (tokenCount) {
+		const { x, y } = tokenCount === 1
+			? lastToken.center
+			: { x: (left + right) / 2, y: (top + bottom) / 2 };
+		if (x !== viewportFollowCenter?.x || y !== viewportFollowCenter?.y) {
+			viewportFollowCenter = { x, y };
+			canvas.pan(viewportFollowCenter);
+		}
+	}
+
+	if (viewportFollowTokens.size) {
+		viewportFollowFrame ??= requestAnimationFrame(followMovingTokens);
+	} else {
+		viewportFollowCenter = null;
+	}
+}
+
 export async function _registerMovementHooks(
 	tokenDocument,
 	move,
@@ -2391,20 +2440,18 @@ export async function _registerMovementHooks(
 	);
 
 	const token = tokenDocument?.object;
-	let animationFrame;
-	const followViewport = () => {
-		if (!settings.centerViewportOnMovement || !token) return;
-		canvas.pan(token.center);
-		animationFrame = requestAnimationFrame(followViewport);
-	};
-	followViewport();
-
 	const movementAnimationPromise =
 		token?.movementAnimationPromise ?? tokenDocument?.movementAnimationPromise;
+	let viewportMovement;
+	if (settings.centerViewportOnMovement && token) {
+		viewportMovement = { finished: false };
+		viewportFollowTokens.set(token, viewportMovement);
+		viewportFollowFrame ??= requestAnimationFrame(followMovingTokens);
+	}
 	try {
 		if (movementAnimationPromise?.then) await movementAnimationPromise;
 	} finally {
-		if (animationFrame) cancelAnimationFrame(animationFrame);
+		if (viewportMovement) viewportMovement.finished = true;
 		Hooks.callAll(
 			`tokenwarp.movementStop`,
 			tokenDocument,
