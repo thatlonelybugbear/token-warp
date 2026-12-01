@@ -1,3 +1,10 @@
+## v14.371.1
+
+- Fixed continuous keyboard movement blocking shortcuts on movement keys, including Ctrl/Cmd + A (Select All). Holding Shift before pressing a movement key restores Foundry's native token rotation. ([#48](https://github.com/thatlonelybugbear/token-warp/issues/48))
+- Continuous keyboard movement respects modifiers required by custom movement bindings and resumes after a slow token update while the movement key is still held.
+- Fixed continuous keyboard movement continuing for players when the game is paused.
+- Viewport follow centers on the moving group when multiple tokens move together.
+
 ## v14.365.4.1
 
 - Improved continuous keyboard movement reliability, including smoother diagonal movement for larger tokens.
