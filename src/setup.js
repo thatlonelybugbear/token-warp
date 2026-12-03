@@ -1,12 +1,13 @@
 import Settings from './settings.js';
 import Constants from './constants.js';
 import { registerBuiltinIntegrations } from './integrations/integrations.js';
+import { followCommittedMovement } from './snake-follow.js';
 import * as tokenwarp from './tokenwarp.js';
 
 const settings = new Settings();
 
 Hooks.once('init', () => {
-	settings.registerSettings();
+	settings.registerSettings(tokenwarp.placeAndTeleportTokens);
 });
 
 Hooks.once('ready', async () => {
@@ -22,6 +23,7 @@ Hooks.once('ready', async () => {
 	const module = game.modules.get(Constants.MODULE_ID);
 	if (module) module.api = api;
 	Hooks.callAll('tokenwarp.ready', api);
+	tokenwarp.enableSnakeMovement();
 	tokenwarp.enableContinuousKeyboardMovement();
 
 	Hooks.on('preMoveToken', tokenwarp._preMoveToken);
@@ -33,6 +35,7 @@ Hooks.once('ready', async () => {
 	Hooks.on('updateActor', tokenwarp._executePostUpdateActor);
 	Hooks.on('preUpdateToken', tokenwarp._executePreUpdateToken);
 	Hooks.on('updateToken', tokenwarp._executePostUpdateToken);
+	Hooks.on('moveToken', followCommittedMovement);
 	Hooks.on('moveToken', tokenwarp._registerMovementHooks);
 	Hooks.on('tokenwarp.movementStart', tokenwarp._executeTokenMovementStart);
 	Hooks.on('tokenwarp.movementStop', tokenwarp._executeTokenMovementStop);

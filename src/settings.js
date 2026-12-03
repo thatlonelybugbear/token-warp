@@ -8,6 +8,8 @@ export default class Settings {
 	static DEFAULT_OUT_OF_BOUNDS_BEHAVIOUR = 'outOfBoundsCheck';
 	static TELEPORT_KEYBIND = 'teleportKey';
 	static BLINK_KEYBIND = 'blinkKey';
+	static SUSPEND_SNAKE_KEYBIND = 'suspendSnakeFollow';
+	static PLACE_TELEPORT_KEYBIND = 'placeAndTeleport';
 	static DISABLE_ROTATION_KEYBIND = 'disableRotationKey';
 	static CONTINUOUS_KEYBOARD_MOVEMENT_KEYBIND =
 		'continuousKeyboardMovementKeybind';
@@ -16,9 +18,9 @@ export default class Settings {
 	static CENTER_VIEWPORT_ON_MOVEMENT_KEYBIND = 'centerViewportOnMovementKeybind';
 	static DEBUG = 'debug';
 
-	registerSettings() {
+	registerSettings(placeAndTeleport) {
 		this._registerWorldSettings();
-		this._registerKeybindings();
+		this._registerKeybindings(placeAndTeleport);
 	}
 
 	_registerWorldSettings() {
@@ -129,11 +131,26 @@ export default class Settings {
 
 	}
 
-	_registerKeybindings() {
+	_registerKeybindings(placeAndTeleport) {
 		game.keybindings.register(Constants.MODULE_ID, Settings.TELEPORT_KEYBIND, {
 			name: 'TOKENWARP.TeleportKeybindName',
-			editable: [{ key: 'KeyQ' }],
+			editable: [{ key: 'KeyJ' }],
 			restricted: true,
+		});
+		game.keybindings.register(Constants.MODULE_ID, Settings.SUSPEND_SNAKE_KEYBIND, {
+			name: 'TOKENWARP.SuspendSnakeKeybindName',
+			editable: [{ key: 'KeyG' }],
+		});
+		game.keybindings.register(Constants.MODULE_ID, Settings.PLACE_TELEPORT_KEYBIND, {
+			name: 'TOKENWARP.PlaceTeleportKeybindName',
+			editable: [{ key: 'KeyJ', modifiers: ['Shift'] }],
+			restricted: true,
+			onDown: ({ repeat }) => {
+				if (!canvas.ready || canvas.activeLayer !== canvas.tokens
+					|| !canvas.tokens.controlled.length) return false;
+				if (!repeat) void placeAndTeleport();
+				return true;
+			},
 		});
 		game.keybindings.register(Constants.MODULE_ID, Settings.BLINK_KEYBIND, {
 			name: 'TOKENWARP.BlinkKeybindName',

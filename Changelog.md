@@ -1,3 +1,10 @@
+## v14.371.2
+
+- Reworked Snake Follow for ruler and keyboard movement. Move a leader alone to bring assigned followers, or select the leader and specific followers to move a subset. Hold G to suspend Snake Follow.
+- Added a Snake Follow Routing tab with spacing controls and an option to match the leader’s animation speed. Followers respect the acting user’s token permissions, and the viewport tracks the leader’s rendered position.
+- Moved the GM Teleport binding to J and added Shift+J to place each selected token at its own destination. Originals dim during placement.
+- Renamed the Walls Block option to Skip animation through walls.
+
 ## v14.371.1
 
 - Fixed continuous keyboard movement blocking shortcuts on movement keys, including Ctrl/Cmd + A (Select All). Holding Shift before pressing a movement key restores Foundry's native token rotation. ([#48](https://github.com/thatlonelybugbear/token-warp/issues/48))

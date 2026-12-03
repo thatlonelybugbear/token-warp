@@ -1,6 +1,13 @@
 import Settings from './settings.js';
 import Constants from './constants.js';
 import {
+	getLeaderFlagState,
+	getSnakeFollowerMove,
+	isSnakeFollowerMove,
+	isSnakeLeaderMove,
+	prepareSnakeMovement,
+} from './snake-follow.js';
+import {
 	isHpZeroUpdate,
 	supportsHpRollData as actorHasHpRollData,
 } from './integrations/hitPointProviders.js';
@@ -93,26 +100,12 @@ export function _preUpdateToken(tdoc, changes, options, userId) {
 	const hasDestination =
 		destination.x !== undefined || destination.y !== undefined;
 
-	// Keyboard and some movement workflows provide position updates here
-	// without a full movement operation payload.
-	if (!isMovementPayload && hasDestination) {
-		const syntheticMove = buildSyntheticMoveFromPositionUpdate(
-			tdoc,
-			changes,
-			options,
-		);
-		if (syntheticMove)
-			routeFollowersFromSyntheticMove(tdoc, syntheticMove, options);
-	}
-
 	const {
 		excludedScene,
 		movementSpeed,
 		movementSwitch,
 		outOfBounds,
 		debug,
-		teleportKey,
-		blinkKey,
 	} = settings;
 
 	// Always stamp animation speed from actor override or world default.
@@ -129,13 +122,7 @@ export function _preUpdateToken(tdoc, changes, options, userId) {
 		return true;
 	const isGM = game.users.get(userId)?.isGM ?? game.user?.isGM;
 	const token = tdoc.object;
-	const teleportAction = !isGM
-		? null
-		: isKeyPressed(teleportKey)
-			? 'displace'
-			: isKeyPressed(blinkKey, 'blinkKey')
-				? 'blink'
-				: null;
+	const teleportAction = isGM && !isSnakeFollowerMove(tdoc, changes, options) ? getTeleportKeyAction() : null;
 	const shouldInstantTeleport = teleportAction === 'displace';
 	if (
 		teleportAction &&
@@ -278,11 +265,139 @@ export function _preUpdateToken(tdoc, changes, options, userId) {
 
 export function _preMoveToken(tokenDocument, move, options) {
 	const movementUserId = getMovementUserId(move, options);
-	routeFollowersBehindLeader(tokenDocument, move, options);
 	if (isKeyPressed(settings.disableRotationKey, 'disableRotationKey')) {
 		move.autoRotate = false;
 	}
 	return _preUpdateToken(tokenDocument, move, options, movementUserId);
+}
+
+function getTeleportKeyAction() {
+	if (isKeyPressed(settings.teleportKey)) return 'displace';
+	if (isKeyPressed(settings.blinkKey, 'blinkKey')) return 'blink';
+	return null;
+}
+
+function prepareTokenMovement(result, selected, preferredLeader, action) {
+	const bypass = action || isKeyPressed(true, Settings.SUSPEND_SNAKE_KEYBIND);
+	// Give the viewport tracker sole control of panning during a snake move.
+	const prepared = prepareSnakeMovement(result, selected, preferredLeader, bypass);
+	const [updates, options] = prepared ?? [];
+	if (!action || !options?.movement || !updates?.length
+		|| Object.values(options.movement).some(({ planned }) => planned)) return prepared;
+
+	// Resolve the hotkey at input time so native constraints see the displacement
+	// rather than a walking path, even if the user releases the key before the update.
+	const movement = { ...options.movement };
+	for (const [id, instruction] of Object.entries(movement)) {
+		const destination = instruction.waypoints?.at(-1);
+		if (!destination) continue;
+		movement[id] = {
+			...instruction,
+			waypoints: [{ ...destination, action, snapped: false, explicit: true, checkpoint: true }],
+			constrainOptions: action === 'displace'
+				? { ...(instruction.constrainOptions ?? options.constrainOptions), ignoreTokens: true }
+				: instruction.constrainOptions,
+		};
+	}
+	return [updates, { ...options, movement, animate: false, tokenwarped: true }];
+}
+
+export function enableSnakeMovement() {
+	const token = CONFIG.Token.objectClass.prototype;
+	const layer = CONFIG.Canvas.layers.tokens.layerClass.prototype;
+	const prepareDrag = token._prepareDragLeftDropUpdates;
+	const prepareKeyboard = layer._prepareKeyboardMovementUpdates;
+
+	token._prepareDragLeftDropUpdates = function (event) {
+		const action = game.user.isGM ? getTeleportKeyAction() : null;
+		let result = prepareDrag.call(this, event);
+		const contexts = event.interactionData.contexts;
+		if (action && contexts && this.layer._movementPlanningContext?.object !== this) {
+			// The ruler's walking path may end early at a blocker. A teleport
+			// targets the preview destination, including each selected token's offset.
+			const options = result?.[1];
+			const movement = {};
+			const updates = [];
+			for (const [id, { destination, origin }] of Object.entries(contexts)) {
+				if (origin.x === destination.x && origin.y === destination.y
+					&& origin.elevation === destination.elevation) continue;
+				updates.push({ _id: id });
+				movement[id] = { ...options?.movement?.[id], waypoints: [destination] };
+			}
+			result = [updates, { ...options, movement }];
+		}
+		return prepareTokenMovement(
+			result,
+			canvas.tokens.controlled.map(({ document }) => document),
+			this.document,
+			action,
+		);
+	};
+	layer._prepareKeyboardMovementUpdates = function (objects, dx, dy, dz) {
+		const controlled = new Set(this.controlled);
+		const selected = objects.every((object) => controlled.has(object)) ? [...controlled] : objects;
+		return prepareTokenMovement(
+			prepareKeyboard.call(this, objects, dx, dy, dz),
+			selected.map(({ document }) => document),
+			null,
+			game.user.isGM ? getTeleportKeyAction() : null,
+		);
+	};
+}
+
+let teleportPlacementActive = false;
+
+export async function placeAndTeleportTokens() {
+	const { scene, tokens } = canvas;
+	if (!game.user.isGM || !canvas.ready || canvas.activeLayer !== tokens || teleportPlacementActive) return;
+	const controlled = tokens.controlled.map(({ document }) => document);
+	const documents = controlled.filter(({ locked }) => !locked);
+	if (!documents.length) return;
+
+	teleportPlacementActive = true;
+	const restoreOpacity = [];
+	try {
+		for (const { object: token } of documents) {
+			if (!token || token.destroyed) continue;
+			const ownMethod = Object.getOwnPropertyDescriptor(token, '_getTargetAlpha');
+			const getTargetAlpha = token._getTargetAlpha;
+			// Placement releases control and refreshes token state, which recomputes alpha.
+			token._getTargetAlpha = function (...args) {
+				return getTargetAlpha.apply(this, args) * 0.35;
+			};
+			restoreOpacity.push(() => {
+				if (ownMethod) Object.defineProperty(token, '_getTargetAlpha', ownMethod);
+				else delete token._getTargetAlpha;
+				if (!token.destroyed) token.renderFlags.set({ refreshState: true });
+			});
+			token.renderFlags.set({ refreshState: true });
+		}
+		const previews = await tokens.placeTokens(documents.map((document) => document.toObject()), {
+			create: false,
+			allowRotation: false,
+			preSkip: () => false,
+		});
+		if (previews.length !== documents.length || canvas.scene !== scene
+			|| documents.some((document) => scene.tokens.get(document.id) !== document || document.locked)) return;
+
+		const instructions = Object.fromEntries(previews.map((preview) => {
+			const { x, y, elevation, level } = preview;
+			return [preview.id, {
+				destination: { x, y, elevation, level, action: 'displace' },
+				constrainOptions: { ignoreTokens: true },
+			}];
+		}));
+		const results = await scene.moveTokens(instructions, { animate: false, tokenwarped: true });
+		if (Object.values(results).some((completed) => !completed))
+			ui.notifications.warn(game.i18n.localize('TOKENWARP.PlaceTeleportIncomplete'));
+	} catch (error) {
+		console.error('Token Warp | Place and Teleport failed', error);
+		ui.notifications.warn(game.i18n.localize('TOKENWARP.PlaceTeleportIncomplete'));
+	} finally {
+		for (const restore of restoreOpacity) restore();
+		teleportPlacementActive = false;
+		if (canvas.scene === scene) restoreControlledTokens(controlled.map(({ id }) => id));
+	}
 }
 
 export function enableContinuousKeyboardMovement() {
@@ -425,35 +540,9 @@ export function enableContinuousKeyboardMovement() {
 	});
 }
 
-function getLeaderFlagState(tokenDocument) {
-	const rawFlag = tokenDocument?.getFlag?.(Constants.MODULE_ID, 'leader');
-	const state = { isLeader: false, follows: null };
-	if (rawFlag === true) {
-		state.isLeader = true;
-		return state;
-	}
-	if (typeof rawFlag === 'string') {
-		const follows = rawFlag.trim();
-		if (follows.length) state.follows = follows;
-		return state;
-	}
-	if (!rawFlag || typeof rawFlag !== 'object') return state;
-
-	const followFromObject = [
-		rawFlag.follow,
-		rawFlag.leaderId,
-		rawFlag.tokenId,
-	].find((value) => typeof value === 'string' && value.trim().length > 0);
-	if (followFromObject) state.follows = followFromObject.trim();
-	if (coerceBoolean(rawFlag.isLeader, false)) state.isLeader = true;
-	if (coerceBoolean(rawFlag.leader, false) && !state.follows)
-		state.isLeader = true;
-	return state;
-}
-
 function getMovementLeaderDialogState(tokenDocument) {
 	const state = getLeaderFlagState(tokenDocument);
-	if (state.isLeader) return { role: 'leader', followTokenId: '' };
+	if (state.isLeader) return { role: 'leader', followTokenId: '', spacing: state.spacing, matchSpeed: state.matchSpeed };
 	if (state.follows)
 		return { role: 'follower', followTokenId: String(state.follows) };
 	return { role: 'none', followTokenId: '' };
@@ -484,435 +573,22 @@ async function persistMovementLeaderFlag(tokenDocument, movementLeader = {}) {
 	const role = String(movementLeader.role ?? 'none').toLowerCase();
 	const followTokenId = String(movementLeader.followTokenId ?? '').trim();
 	if (role === 'leader') {
-		await tokenDocument.setFlag(Constants.MODULE_ID, 'leader', true);
+		await tokenDocument.update({
+			'flags.tokenwarp.leader': true,
+			'flags.tokenwarp.snakeMatchSpeed': coerceBoolean(movementLeader.matchSpeed),
+			'flags.tokenwarp.snakeSpacing': movementLeader.spacing === 'keep' ? 'keep' : 'close',
+		});
 		return;
 	}
 	if (role === 'follower' && followTokenId) {
-		await tokenDocument.setFlag(Constants.MODULE_ID, 'leader', {
-			follow: followTokenId,
-		});
+		const previous = tokenDocument.getFlag(Constants.MODULE_ID, 'leader');
+		const flag = typeof previous === 'object' && previous
+			? { follow: followTokenId, '-=isLeader': null, '-=leader': null }
+			: { follow: followTokenId };
+		await tokenDocument.setFlag(Constants.MODULE_ID, 'leader', flag);
 		return;
 	}
 	await tokenDocument.unsetFlag(Constants.MODULE_ID, 'leader');
-}
-
-function getTokenDocumentPosition(tokenDocument) {
-	const x = Number(tokenDocument?.x ?? tokenDocument?._source?.x);
-	const y = Number(tokenDocument?.y ?? tokenDocument?._source?.y);
-	return {
-		x: Number.isFinite(x) ? x : 0,
-		y: Number.isFinite(y) ? y : 0,
-	};
-}
-
-function getTokenDocumentMovementWaypoint(tokenDocument, action) {
-	if (!tokenDocument) return null;
-	const x = Number(tokenDocument?._source?.x ?? tokenDocument?.x);
-	const y = Number(tokenDocument?._source?.y ?? tokenDocument?.y);
-	if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-	return {
-		x,
-		y,
-		elevation: Number(
-			tokenDocument?._source?.elevation ?? tokenDocument?.elevation ?? 0,
-		),
-		width: Number(tokenDocument?._source?.width ?? tokenDocument?.width ?? 1),
-		height: Number(
-			tokenDocument?._source?.height ?? tokenDocument?.height ?? 1,
-		),
-		shape: tokenDocument?._source?.shape ?? tokenDocument?.shape,
-		action:
-			normalizeMovementAction(action ?? tokenDocument?.movementAction) ??
-			'walk',
-		snapped: true,
-		explicit: true,
-		checkpoint: true,
-	};
-}
-
-function getTokenGridFootprint(tokenDocument) {
-	const width = Number(tokenDocument?.width ?? tokenDocument?._source?.width);
-	const height = Number(
-		tokenDocument?.height ?? tokenDocument?._source?.height,
-	);
-	const footprint = Math.max(
-		1,
-		Math.ceil(Number.isFinite(width) ? width : 1),
-		Math.ceil(Number.isFinite(height) ? height : 1),
-	);
-	return footprint;
-}
-
-function toMovementWaypoint(waypoint) {
-	if (!waypoint || typeof waypoint !== 'object') return null;
-	const x = Number(waypoint.x);
-	const y = Number(waypoint.y);
-	if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-
-	const cleanWaypoint = { x, y };
-	for (const key of [
-		'elevation',
-		'width',
-		'height',
-		'shape',
-		'action',
-		'snapped',
-		'explicit',
-		'checkpoint',
-	]) {
-		if (waypoint[key] !== undefined) cleanWaypoint[key] = waypoint[key];
-	}
-	return cleanWaypoint;
-}
-
-function movementWaypointsEqual(a, b) {
-	if (!a || !b) return false;
-	if (Number(a.x) !== Number(b.x)) return false;
-	if (Number(a.y) !== Number(b.y)) return false;
-	if (a.elevation === undefined || b.elevation === undefined) return true;
-	return Number(a.elevation) === Number(b.elevation);
-}
-
-function getLeaderPathWaypoints(tokenDocument, move, options) {
-	const moveWaypoints = [];
-	if (Array.isArray(move?.passed?.waypoints))
-		moveWaypoints.push(...move.passed.waypoints);
-	if (Array.isArray(move?.pending?.waypoints))
-		moveWaypoints.push(...move.pending.waypoints);
-
-	let sourceWaypoints = moveWaypoints.length
-		? moveWaypoints
-		: (options?.movement?.[tokenDocument?.id]?.waypoints ?? []);
-	if (
-		!moveWaypoints.length &&
-		Array.isArray(sourceWaypoints) &&
-		sourceWaypoints.length &&
-		typeof tokenDocument?.getCompleteMovementPath === 'function'
-	) {
-		const origin = {
-			x: tokenDocument._source?.x ?? tokenDocument.x,
-			y: tokenDocument._source?.y ?? tokenDocument.y,
-			elevation: tokenDocument._source?.elevation ?? tokenDocument.elevation,
-			width: tokenDocument._source?.width ?? tokenDocument.width,
-			height: tokenDocument._source?.height ?? tokenDocument.height,
-			shape: tokenDocument._source?.shape ?? tokenDocument.shape,
-		};
-		try {
-			const completePath = tokenDocument.getCompleteMovementPath([
-				origin,
-				...sourceWaypoints,
-			]);
-			if (Array.isArray(completePath) && completePath.length > 1) {
-				completePath.shift();
-				sourceWaypoints = completePath;
-			}
-		} catch {}
-	}
-	const path = [];
-	for (const rawWaypoint of sourceWaypoints) {
-		const waypoint = toMovementWaypoint(rawWaypoint);
-		if (!waypoint) continue;
-		if (
-			path.length &&
-			movementWaypointsEqual(path[path.length - 1], waypoint)
-		) {
-			continue;
-		}
-		path.push(waypoint);
-	}
-	return path;
-}
-
-function getFollowerDocuments(leaderTokenDocument, move) {
-	const controlledTokens = Array.from(canvas?.tokens?.controlled ?? []);
-	if (controlledTokens.length <= 1) return [];
-
-	const leaderOrigin = move?.origin
-		? {
-				x: Number(move.origin.x),
-				y: Number(move.origin.y),
-			}
-		: getTokenDocumentPosition(leaderTokenDocument);
-
-	const followers = [];
-	const leaderCandidateIds =
-		getTokenDocumentLeaderCandidateIds(leaderTokenDocument);
-	for (const token of controlledTokens) {
-		const followerDocument = token?.document;
-		if (!followerDocument || followerDocument.id === leaderTokenDocument?.id) {
-			continue;
-		}
-
-		const relation = getLeaderFlagState(followerDocument);
-		if (relation.isLeader) continue;
-		if (relation.follows && !leaderCandidateIds.has(String(relation.follows))) {
-			continue;
-		}
-		followers.push({
-			document: followerDocument,
-			explicit: relation.follows
-				? leaderCandidateIds.has(String(relation.follows))
-				: false,
-		});
-	}
-
-	followers.sort((a, b) => {
-		if (a.explicit !== b.explicit) return a.explicit ? -1 : 1;
-		const aPos = getTokenDocumentPosition(a.document);
-		const bPos = getTokenDocumentPosition(b.document);
-		const distA = Math.hypot(aPos.x - leaderOrigin.x, aPos.y - leaderOrigin.y);
-		const distB = Math.hypot(bPos.x - leaderOrigin.x, bPos.y - leaderOrigin.y);
-		if (distA !== distB) return distA - distB;
-		return String(a.document.id).localeCompare(String(b.document.id));
-	});
-
-	return followers.map((entry) => entry.document);
-}
-
-function getActiveLeaderTokenDocument(tokenDocument, options) {
-	const tokenState = getLeaderFlagState(tokenDocument);
-	if (tokenState.isLeader) return tokenDocument;
-
-	const controlledTokens = Array.from(canvas?.tokens?.controlled ?? []);
-	const leaderDocuments = controlledTokens
-		.map((token) => token?.document)
-		.filter((document) => document && getLeaderFlagState(document).isLeader);
-	if (!leaderDocuments.length) return null;
-	if (leaderDocuments.length === 1) return leaderDocuments[0];
-
-	const leaderWithMovement = leaderDocuments.filter(
-		(document) => options?.movement?.[document.id],
-	);
-	if (leaderWithMovement.length) return leaderWithMovement[0];
-	return leaderDocuments[0];
-}
-
-function buildFollowerWaypoints(leaderPath, trailingOffset) {
-	if (!Array.isArray(leaderPath) || !leaderPath.length) return [];
-	const maxLength = Math.max(0, leaderPath.length - trailingOffset);
-	if (maxLength === 0) return [];
-
-	const waypoints = foundry.utils.duplicate(leaderPath.slice(0, maxLength));
-	const lastWaypoint = waypoints.at(-1);
-	for (const waypoint of waypoints) {
-		waypoint.checkpoint = false;
-	}
-	if (lastWaypoint) {
-		lastWaypoint.explicit = true;
-	}
-	return waypoints;
-}
-
-function applyFollowerDimensionsToWaypoints(waypoints, followerDocument) {
-	if (!Array.isArray(waypoints) || !waypoints.length) return waypoints;
-	const width = Number(
-		followerDocument?._source?.width ?? followerDocument?.width,
-	);
-	const height = Number(
-		followerDocument?._source?.height ?? followerDocument?.height,
-	);
-	const shape = followerDocument?._source?.shape ?? followerDocument?.shape;
-	for (const waypoint of waypoints) {
-		if (!waypoint || typeof waypoint !== 'object') continue;
-		if (Number.isFinite(width) && width > 0) waypoint.width = width;
-		if (Number.isFinite(height) && height > 0) waypoint.height = height;
-		if (shape !== undefined) waypoint.shape = shape;
-	}
-	return waypoints;
-}
-
-function buildSyntheticMoveFromPositionUpdate(tokenDocument, changes, options) {
-	if (!tokenDocument || !changes || typeof changes !== 'object') return null;
-	if (changes.destination || changes.origin) return null;
-	const x = Number(changes.x);
-	const y = Number(changes.y);
-	if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-
-	const origin = {
-		x: Number(tokenDocument._source?.x ?? tokenDocument.x),
-		y: Number(tokenDocument._source?.y ?? tokenDocument.y),
-		elevation: Number(
-			tokenDocument._source?.elevation ?? tokenDocument.elevation ?? 0,
-		),
-		width: Number(tokenDocument._source?.width ?? tokenDocument.width ?? 1),
-		height: Number(tokenDocument._source?.height ?? tokenDocument.height ?? 1),
-		shape: tokenDocument._source?.shape ?? tokenDocument.shape,
-	};
-	if (!Number.isFinite(origin.x) || !Number.isFinite(origin.y)) return null;
-	if (origin.x === x && origin.y === y) return null;
-
-	const destination = {
-		x,
-		y,
-		elevation: origin.elevation,
-		width: origin.width,
-		height: origin.height,
-		shape: origin.shape,
-		action: tokenDocument.movementAction,
-		snapped: true,
-		explicit: true,
-		checkpoint: true,
-	};
-
-	return {
-		id: options?._movementArguments?.movementId ?? foundry.utils.randomID(),
-		origin,
-		destination: {
-			x: destination.x,
-			y: destination.y,
-			elevation: destination.elevation,
-			width: destination.width,
-			height: destination.height,
-			shape: destination.shape,
-		},
-		passed: {
-			waypoints: [destination],
-		},
-		pending: {
-			waypoints: [],
-		},
-	};
-}
-
-function routeFollowersFromSyntheticMove(
-	tokenDocument,
-	syntheticMove,
-	options,
-) {
-	if (!tokenDocument || !syntheticMove || typeof options !== 'object')
-		return false;
-
-	const leaderTokenDocument = getActiveLeaderTokenDocument(
-		tokenDocument,
-		options,
-	);
-	if (!leaderTokenDocument) return false;
-	if (leaderTokenDocument.id === tokenDocument.id) {
-		return routeFollowersBehindLeader(tokenDocument, syntheticMove, options);
-	}
-
-	const deltaX =
-		Number(syntheticMove.destination?.x) - Number(syntheticMove.origin?.x);
-	const deltaY =
-		Number(syntheticMove.destination?.y) - Number(syntheticMove.origin?.y);
-	if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) return false;
-
-	const leaderPosition = getTokenDocumentPosition(leaderTokenDocument);
-	const leaderSyntheticMove = buildSyntheticMoveFromPositionUpdate(
-		leaderTokenDocument,
-		{
-			x: leaderPosition.x + deltaX,
-			y: leaderPosition.y + deltaY,
-		},
-		options,
-	);
-	if (!leaderSyntheticMove) {
-		return false;
-	}
-	return routeFollowersBehindLeader(
-		leaderTokenDocument,
-		leaderSyntheticMove,
-		options,
-	);
-}
-
-function routeFollowersBehindLeader(tokenDocument, move, options) {
-	if (!tokenDocument || !move || typeof options !== 'object') return false;
-
-	const leaderTokenDocument = getActiveLeaderTokenDocument(
-		tokenDocument,
-		options,
-	);
-	if (!leaderTokenDocument) return false;
-
-	const routingState = options._tokenwarpSnakeRoute;
-	if (routingState?.leaderId === leaderTokenDocument.id) return false;
-
-	const followers = getFollowerDocuments(leaderTokenDocument, move);
-	if (!followers.length) return false;
-
-	const leaderPath = getLeaderPathWaypoints(
-		leaderTokenDocument,
-		leaderTokenDocument.id === tokenDocument.id ? move : null,
-		options,
-	);
-	if (!leaderPath.length) return false;
-
-	options.movement ??= {};
-	const leaderMovementData = foundry.utils.duplicate(
-		options.movement?.[leaderTokenDocument.id] ?? {},
-	);
-	const leadAction = leaderPath[0]?.action;
-	const leaderOriginWaypoint =
-		toMovementWaypoint({
-			...(move.origin ?? {}),
-			action: leadAction,
-			snapped: true,
-			explicit: true,
-			checkpoint: true,
-		}) ?? getTokenDocumentMovementWaypoint(leaderTokenDocument, leadAction);
-	const stepSnake = leaderPath.length <= 1 && !!leaderOriginWaypoint;
-	let trailingWaypoint = leaderOriginWaypoint
-		? foundry.utils.duplicate(leaderOriginWaypoint)
-		: null;
-
-	let trailingOffset = 0;
-	let previousFootprint = getTokenGridFootprint(leaderTokenDocument);
-	const leaderCandidateIds =
-		getTokenDocumentLeaderCandidateIds(leaderTokenDocument);
-	for (const followerDocument of followers) {
-		if (leaderCandidateIds.has(String(followerDocument.id))) continue;
-		const followerFootprint = getTokenGridFootprint(followerDocument);
-		trailingOffset += Math.max(previousFootprint, followerFootprint);
-
-		const followerMovementData = foundry.utils.duplicate(
-			options.movement?.[followerDocument.id] ?? leaderMovementData,
-		);
-		if (stepSnake && trailingWaypoint) {
-			const followerWaypoints = [foundry.utils.duplicate(trailingWaypoint)];
-			applyFollowerDimensionsToWaypoints(followerWaypoints, followerDocument);
-			followerMovementData.waypoints = followerWaypoints;
-			trailingWaypoint = getTokenDocumentMovementWaypoint(
-				followerDocument,
-				leadAction,
-			);
-		} else {
-			let followerWaypoints = buildFollowerWaypoints(
-				leaderPath,
-				trailingOffset,
-			);
-			// Prevent fallback to Foundry's translated mirror movement
-			// when a follower has no segment to advance this step.
-			if (!followerWaypoints.length) {
-				const holdWaypoint = getTokenDocumentMovementWaypoint(
-					followerDocument,
-					leadAction,
-				);
-				if (holdWaypoint) followerWaypoints = [holdWaypoint];
-			}
-			applyFollowerDimensionsToWaypoints(followerWaypoints, followerDocument);
-			followerMovementData.waypoints = followerWaypoints;
-		}
-		if (!followerMovementData.method && leaderMovementData.method) {
-			followerMovementData.method = leaderMovementData.method;
-		}
-		if (
-			followerMovementData.constrainOptions === undefined &&
-			leaderMovementData.constrainOptions !== undefined
-		) {
-			followerMovementData.constrainOptions = foundry.utils.duplicate(
-				leaderMovementData.constrainOptions,
-			);
-		}
-		options.movement[followerDocument.id] = followerMovementData;
-		previousFootprint = followerFootprint;
-	}
-
-	options._tokenwarpSnakeRoute = {
-		leaderId: leaderTokenDocument.id,
-		movementId: move.id,
-	};
-	return true;
 }
 
 function getCurrentSegmentWaypoints({ changes, fallbackDestination }) {
@@ -1268,7 +944,11 @@ function getMovementSpeed(movement, options, settings, tdoc, lookupOptions) {
 
 	const speed = pickSpeedOverride() ?? Number(settings.movementSpeed);
 	if (Number.isFinite(speed) && speed > 0) {
-		foundry.utils.setProperty(options, 'animation.movementSpeed', speed);
+		const { speedLimit, matchSpeed } = getSnakeFollowerMove(tdoc, movement) ?? {};
+		const animationSpeed = Number.isFinite(speedLimit) && speedLimit > 0
+			? (matchSpeed ? speedLimit : Math.min(speed, speedLimit))
+			: speed;
+		foundry.utils.setProperty(options, 'animation.movementSpeed', animationSpeed);
 	}
 }
 
@@ -1708,7 +1388,7 @@ async function _renderDialog() {
 
 	const movementLeaderContent = (() => {
 		if (!tokenDocument?.id) {
-			return '';
+			return `<p class="notes">${game.i18n.localize('TOKENWARP.LeaderNoTokenHint')}</p>`;
 		}
 		const selectedRole = savedLeaderState.role;
 		const selectedFollowTokenId = savedLeaderState.followTokenId;
@@ -1741,39 +1421,60 @@ async function _renderDialog() {
 			followOptions += `<option value="${selectedFollowTokenId}" selected>${selectedFollowTokenId}</option>`;
 		}
 
+		const info = (key) => {
+			const hint = foundry.utils.escapeHTML(game.i18n.localize(key));
+			return `<span class="fa-solid fa-circle-info" tabindex="0" data-tooltip="${hint}" aria-label="${hint}"></span>`;
+		};
 		return `
-      <hr>
-      <h3 style="margin: 0 0 0.5rem;">${game.i18n.localize('TOKENWARP.LeaderSectionLabel')}</h3>
-      <div class="form-group">
-        <label>${game.i18n.localize('TOKENWARP.LeaderRoleLabel')}</label>
+      <div class="form-group" style="margin-block-start: 0.5rem">
+        <label>${game.i18n.localize('TOKENWARP.LeaderRoleLabel')} ${info('TOKENWARP.LeaderRoleHint')}</label>
         <div class="form-fields">
           <select name="movementLeader.role" data-tw-leader-role>${roleOptions}</select>
         </div>
-        <p class="hint">${game.i18n.localize('TOKENWARP.LeaderRoleHint')}</p>
+      </div>
+      <div class="form-group" data-tw-spacing-row>
+        <label>${game.i18n.localize('TOKENWARP.LeaderSpacingLabel')}</label>
+        <div class="form-fields">
+          <select name="movementLeader.spacing">
+            <option value="close">${game.i18n.localize('TOKENWARP.LeaderSpacingClose')}</option>
+            <option value="keep" ${savedLeaderState.spacing === 'keep' ? 'selected' : ''}>${game.i18n.localize('TOKENWARP.LeaderSpacingKeep')}</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group" data-tw-match-speed-row style="display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center">
+        <label for="tw-match-speed" style="white-space: normal; overflow-wrap: anywhere">${game.i18n.localize('TOKENWARP.LeaderMatchSpeedLabel')} ${info('TOKENWARP.LeaderMatchSpeedHint')}</label>
+        <div class="form-fields">
+          <input id="tw-match-speed" type="checkbox" name="movementLeader.matchSpeed" ${savedLeaderState.matchSpeed ? 'checked' : ''}>
+        </div>
       </div>
       <div class="form-group" data-tw-follow-row>
-        <label>${game.i18n.localize('TOKENWARP.LeaderFollowLabel')}</label>
+        <label>${game.i18n.localize('TOKENWARP.LeaderFollowLabel')} ${info('TOKENWARP.LeaderFollowHint')}</label>
         <div class="form-fields">
           <select name="movementLeader.followTokenId">${followOptions}</select>
         </div>
-        <p class="hint">${game.i18n.localize('TOKENWARP.LeaderFollowHint')}</p>
       </div>
     `;
 	})();
 
 	const content = `
         <div class="tw-tabs" data-group="tokenwarp">
-            <nav class="tabs" data-group="tokenwarp" aria-label="Token Warp tabs">
+            <nav class="tabs" style="flex-wrap: wrap" data-group="tokenwarp" aria-label="Token Warp tabs">
             <a class="item active" data-tab="triggers" data-group="tokenwarp">Triggers</a>
             <a class="item" data-tab="animation" data-group="tokenwarp">Movement animation speed</a>
+            <a class="item" data-tab="snake" data-group="tokenwarp">${game.i18n.localize('TOKENWARP.LeaderSectionLabel')}</a>
             </nav>
             <section class="content">
             <div class="tab active" data-tab="triggers" data-group="tokenwarp">
-                ${triggerPresetsContent}
-                ${triggersContent}
+                <div role="region" aria-label="Trigger settings" tabindex="0"
+                  style="display: grid; gap: 4px; max-block-size: max(4rem, calc(100dvh - 12rem)); overflow-y: auto; scrollbar-gutter: stable">
+                    ${triggerPresetsContent}
+                    ${triggersContent}
+                </div>
             </div>
             <div class="tab" data-tab="animation" data-group="tokenwarp">
                 ${animationContent}
+            </div>
+            <div class="tab" data-tab="snake" data-group="tokenwarp">
                 ${movementLeaderContent}
             </div>
             </section>
@@ -1812,7 +1513,7 @@ async function _renderDialog() {
 		const dialog = new foundry.applications.api.DialogV2({
 			content,
 			window: { title: `${name} ${game.i18n.localize('TOKENWARP.Menu')}` },
-			position: { width: 460 },
+			position: { width: 560 },
 			form: { closeOnSubmit: false },
 			buttons,
 			submit: async (result, submittedDialog) => {
@@ -1916,18 +1617,18 @@ async function _renderDialog() {
 				const leaderRoleInput = dialog.element.querySelector(
 					"select[name='movementLeader.role']",
 				);
-				const followerRow = dialog.element.querySelector(
-					'[data-tw-follow-row]',
-				);
+				const roleRows = [
+					['follower', dialog.element.querySelector('[data-tw-follow-row]')],
+					['leader', dialog.element.querySelector('[data-tw-spacing-row]')],
+					['leader', dialog.element.querySelector('[data-tw-match-speed-row]')],
+				];
 				const applyLeaderRoleUI = () => {
-					if (!(followerRow instanceof HTMLElement)) return;
-					const isFollower = leaderRoleInput?.value === 'follower';
-					followerRow.style.display = isFollower ? '' : 'none';
-					followerRow
-						.querySelectorAll('input, select, textarea, button')
-						.forEach((el) => {
-							el.disabled = !isFollower;
-						});
+					for (const [role, row] of roleRows) {
+						if (!row) continue;
+						const visible = leaderRoleInput?.value === role;
+						row.style.display = visible ? '' : 'none';
+						row.querySelector('select, input').disabled = !visible;
+					}
 				};
 				if (leaderRoleInput) {
 					leaderRoleInput.addEventListener('change', applyLeaderRoleUI);
@@ -2027,6 +1728,7 @@ async function _renderDialog() {
 				};
 
 				const getActiveTabId = () => {
+					if (dialog.element.querySelector(".tw-tabs nav [data-tab='snake'].active")) return 'snake';
 					const navAnimation = dialog.element.querySelector(
 						".tw-tabs > nav.tabs [data-tab='animation']",
 					);
@@ -2050,6 +1752,15 @@ async function _renderDialog() {
 
 				runResetForActiveTab = () => {
 					const activeTabId = getActiveTabId();
+					if (activeTabId === 'snake') {
+						if (!leaderRoleInput) return false;
+						leaderRoleInput.value = 'none';
+						dialog.element.querySelector('[name="movementLeader.spacing"]').value = 'close';
+						dialog.element.querySelector('[name="movementLeader.matchSpeed"]').checked = false;
+						dialog.element.querySelector('[name="movementLeader.followTokenId"]').value = '';
+						applyLeaderRoleUI();
+						return true;
+					}
 					return activeTabId === 'animation'
 						? resetAnimationScope()
 						: resetTriggerScope();
@@ -2372,9 +2083,15 @@ export async function _executePostUpdateToken(
 		);
 	}
 }
+function getRenderedTokenCenter(token) {
+	if (token.mesh?.position) return token.mesh.position;
+	const { x, y, width, height } = token.bounds;
+	return { x: x + width / 2, y: y + height / 2 };
+}
+
 function followMovingTokens() {
 	viewportFollowFrame = null;
-	if (!settings.centerViewportOnMovement || !canvas.ready) {
+	if (!canvas.ready) {
 		viewportFollowTokens.clear();
 		viewportFollowCenter = null;
 		return;
@@ -2386,8 +2103,11 @@ function followMovingTokens() {
 	let bottom = -Infinity;
 	let tokenCount = 0;
 	let lastToken;
+	let snakeLeader;
+	const centerOrdinaryMovement = settings.centerViewportOnMovement;
 	for (const [token, movement] of viewportFollowTokens) {
-		if (token.destroyed || token.document.parent !== canvas.scene) {
+		if (token.destroyed || token.document.parent !== canvas.scene
+			|| (!movement.snakeLeader && !centerOrdinaryMovement)) {
 			viewportFollowTokens.delete(token);
 			continue;
 		}
@@ -2398,12 +2118,14 @@ function followMovingTokens() {
 		bottom = Math.max(bottom, y + height);
 		tokenCount++;
 		lastToken = token;
+		if (movement.snakeLeader) snakeLeader = token;
 		if (movement.finished) viewportFollowTokens.delete(token);
 	}
 
 	if (tokenCount) {
-		const { x, y } = tokenCount === 1
-			? lastToken.center
+		const cameraToken = snakeLeader ?? (tokenCount === 1 ? lastToken : null);
+		const { x, y } = cameraToken
+			? getRenderedTokenCenter(cameraToken)
 			: { x: (left + right) / 2, y: (top + bottom) / 2 };
 		if (x !== viewportFollowCenter?.x || y !== viewportFollowCenter?.y) {
 			viewportFollowCenter = { x, y };
@@ -2443,8 +2165,12 @@ export async function _registerMovementHooks(
 	const movementAnimationPromise =
 		token?.movementAnimationPromise ?? tokenDocument?.movementAnimationPromise;
 	let viewportMovement;
-	if (settings.centerViewportOnMovement && token) {
-		viewportMovement = { finished: false };
+	const snakeLeader = isSnakeLeaderMove(move);
+	if (token && isSnakeFollowerMove(tokenDocument, move, options)) {
+		viewportFollowTokens.delete(token);
+	} else if (token && (snakeLeader || settings.centerViewportOnMovement)) {
+		viewportMovement = { finished: false, snakeLeader };
+		viewportFollowTokens.delete(token);
 		viewportFollowTokens.set(token, viewportMovement);
 		viewportFollowFrame ??= requestAnimationFrame(followMovingTokens);
 	}

@@ -8,21 +8,36 @@
 ![Latest Release Download Count](https://img.shields.io/badge/dynamic/json?url=https://api.github.com/repos/thatlonelybugbear/token-warp/releases/latest&query=$.assets[1].download_count&label=LATEST%20DOWNLOADS&color=2b82fc&style=for-the-badge)
 [![Forge Installs](https://img.shields.io/badge/dynamic/json?label=Forge%20Installs&query=package.installs&suffix=%25&url=https://forge-vtt.com/api/bazaar/package/tokenwarp&colorB=68a74f&style=for-the-badge)](https://forge-vtt.com/bazaar#package=tokenwarp)
 
-## Description
+Token Warp is a system-agnostic Foundry VTT module for controlling token movement and animation. It adds Snake Follow formations, GM teleport shortcuts, viewport follow, and actor-configurable macro triggers.
 
-A **system agnostic** Foundry VTT module that helps prevent accidental map reveals by controlling token movement animation behavior.
+Open **Token Warp Menu** from the actor sheet’s header controls to configure **Triggers**, **Movement animation speed**, or **Snake Follow Routing**. World defaults and scene exclusions are in Token Warp’s module settings.
 
-It also provides settings for:
+## Snake Follow Routing
 
-- default movement animation behavior,
-- default token movement animation speed,
-- optional scene exclusions for `No movement animations`.
+Open **Token Warp Menu → Snake Follow Routing** from a placed token. Set one token to **Leader** and assign other tokens to it using **Follower → Follow Token**.
 
-For Foundry v13, Token Warp includes actor-configurable macro triggers for token lifecycle, token update, actor update, movement start/stop, and actor HP-zero events.
+- Select and move the leader alone to bring its assigned followers on the same scene level.
+- Select the leader and specific followers to move a subset. Unassigned tokens can join this way, too.
+- Use **Keep initial gaps** to maintain the group's spacing, or **Fall behind** to close up to one step for standard tokens, with extra clearance for larger tokens.
+- Check **Match leader’s animation speed** to animate all followers at the leader’s pace. By default, the leader’s speed is a cap and slower followers keep their own pace.
+- Hold **G** while moving to suspend Snake Follow for that move.
+- During Snake Follow, the camera tracks the leader regardless of the general viewport follow setting.
 
-## Trigger Presets (v1)
+Existing token flags still work. The leader uses `flags.tokenwarp.leader = true`, a follower uses `flags.tokenwarp.leader = { follow: "<leaderTokenId>" }`, and leader options use `flags.tokenwarp.snakeSpacing = "keep"` and `flags.tokenwarp.snakeMatchSpeed = true`.
 
-In the Actor-sheet Token Warp dialog (`Triggers` tab), five quick preset buttons are available:
+## Teleport and Blink
+
+These GM shortcuts bypass Snake Follow. You can rebind them and **Suspend Snake Follow** in Foundry’s **Configure Controls**.
+
+| Default | Action |
+| --- | --- |
+| Hold **J** while moving | Teleport selected tokens while preserving their relative offsets. |
+| Hold **B** while moving | Blink selected tokens to their destinations. |
+| Press **Shift+J** | Place and Teleport. Click a destination for each selected token, then the tokens move together. Press **Escape** to cancel. |
+
+## Trigger Presets
+
+The scrollable **Triggers** tab has five presets.
 
 - `Spawn`
 - `Despawn`
@@ -37,7 +52,7 @@ When you set `All hooks`, that UUID is copied only to the currently active prese
 
 ## Trigger hooks
 
-Token Warp exposes explicit hooks that users/modules can call and that can be mapped in the Token Warp Triggers dialog:
+Token Warp exposes explicit hooks that users/modules can call and that can be mapped in the **Triggers** tab.
 
 - `tokenwarp.movementStart(token, move, options, userId, tag)`
 - `tokenwarp.movementStop(token, move, options, userId, tag)`
@@ -80,30 +95,20 @@ Hooks.once('tokenwarp.ready', (api) => {
 
 ## Actor Movement Animation Overrides
 
-In the Token Warp Actor-sheet dialog there is a `Movement animation speed` tab.
+Open **Movement animation speed** in the actor sheet’s **Token Warp Menu**.
 
 - `Override animation speeds` enables per-actor animation speed overrides.
 - If override is enabled, the actor override takes precedence over the world `Token movement animation speed` setting when Token Warp applies `options.animation.movementSpeed`.
 - On `dnd5e`, the tab auto-builds per-mode speed inputs from non-zero `actor.system.attributes.movement` values and pre-fills them from movement ratios (faster movement modes get faster initial animation speeds).
-- If multiple tokens are controlled and moved together, Token Warp uses the global `Token movement animation speed` for all selected tokens, and skips per-actor overrides for that move.
+- Ordinary multi-token movement uses the global `Token movement animation speed`. Snake Follow also applies the leader’s animation speed cap or match setting.
 
 ## Movement Behavior Notes
 
-- `Walls block` applies only when Foundry Core `Unconstrained movement` is enabled for the GM.
-- If Core `Unconstrained movement` is disabled, `Walls block` has no extra effect.
+- `Skip animation through walls` applies when the GM uses Foundry’s **Unconstrained movement**. Moves that cross a wall play without animation.
 - `Disallow out of bounds movement` clamps movement to the nearest valid destination; it does not force no-animation by itself.
 - Keybinding `Disable Token Rotation Key` is per-user. While held, it temporarily suppresses movement auto-rotation.
 - Teleport-key movement ignores regions it passes over and lands in.
 - Blink-key movement ignores regions it passes over, but triggers behavior in the destination region.
-
-## Leader Snake Follow (selected tokens)
-
-When multiple tokens are selected and moved together, you can designate one token as the route leader:
-
-- Set leader token flag: `token.document.setFlag("tokenwarp", "leader", true)`
-- Optional follower targeting flag shape: `token.document.setFlag("tokenwarp", "leader", { follow: "<leaderTokenId>" })`
-
-If a moved token is marked as leader, other selected tokens follow the same waypoint route behind it in a snake-like line with grid-based spacing. Tokens marked as leaders are excluded from following.
 
 <hr>
 If you like what I do, consider supporting this lonely bugbear.
